@@ -3,11 +3,22 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import VotingClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
 
 # 1. Konfigurasi Halaman
 st.set_page_config(page_title="Rekomendasi Tanaman", page_icon="🌱", layout="centered")
 
-MODELS_DIR = Path(__file__).resolve().parent / "pynbCxv" / "models_improved"
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "pynbCxv" / "models_improved"
+CSV_PATH = BASE_DIR / "pynbCxv" / "Crop_recommendation.csv"
+
 AVAILABLE_MODELS = {
     "Ensemble (DT + SVM + MLP + KNN)": ("Ensemble.pkl", "Scaler_Ensemble.pkl"),
     "SVM (Support Vector Machine)": ("SVM.pkl", "Scaler_SVM.pkl"),
@@ -59,24 +70,80 @@ def format_crop(crop_key: str) -> str:
     return f"{indo} ({crop_key.upper()})" if indo else crop_key.upper()
 
 
-# 2. Fungsi Memuat Model, Scaler, dan Profil Ideal Tanaman
+# 2. Fungsi Memuat Model (dengan fallback otomatis jika versi scikit-learn di server berbeda)
+@st.cache_resource
+def _train_fallback_models():
+    """Melatih ulang model dengan hyperparameter terbaik dari notebook jika file .pkl tidak kompatibel antar versi scikit-learn."""
+    df = pd.read_csv(CSV_PATH)
+    X = df[FEATURES]
+    y = df["label"]
+    X_train, _, y_train, _ = train_test_split(
+        X, y, test_size=0.20, random_state=42, stratify=y
+    )
+
+    scaler = StandardScaler().fit(X_train)
+    X_train_scaled = scaler.transform(X_train)
+
+    dt = DecisionTreeClassifier(
+        max_depth=12, min_samples_split=4, min_samples_leaf=2, random_state=42
+    ).fit(X_train_scaled, y_train)
+    svm = SVC(C=10, kernel="linear", random_state=42).fit(X_train_scaled, y_train)
+    mlp = MLPClassifier(
+        hidden_layer_sizes=(64,),
+        activation="relu",
+        alpha=0.001,
+        max_iter=600,
+        random_state=42,
+    ).fit(X_train_scaled, y_train)
+    knn = KNeighborsClassifier(
+        n_neighbors=5, weights="uniform", metric="manhattan"
+    ).fit(X_train_scaled, y_train)
+
+    ensemble = VotingClassifier(
+        estimators=[
+            ("dt", DecisionTreeClassifier(max_depth=12, min_samples_split=4, min_samples_leaf=2, random_state=42)),
+            ("svm", CalibratedClassifierCV(SVC(C=10, kernel="linear", random_state=42), ensemble=False)),
+            ("nn", MLPClassifier(hidden_layer_sizes=(64,), activation="relu", alpha=0.001, max_iter=600, random_state=42)),
+            ("knn", KNeighborsClassifier(n_neighbors=5, weights="uniform", metric="manhattan")),
+        ],
+        voting="soft",
+    ).fit(X_train_scaled, y_train)
+
+    return {
+        "Ensemble.pkl": (ensemble, scaler),
+        "SVM.pkl": (svm, scaler),
+        "MLP.pkl": (mlp, scaler),
+        "DT.pkl": (dt, scaler),
+        "KNN.pkl": (knn, scaler),
+    }
+
+
 @st.cache_resource
 def load_model(model_filename: str, scaler_filename: str):
-    with open(MODELS_DIR / model_filename, "rb") as file_model:
-        model = pickle.load(file_model)
-    with open(MODELS_DIR / scaler_filename, "rb") as file_scaler:
-        scaler = pickle.load(file_scaler)
-    return model, scaler
+    model_path = MODELS_DIR / model_filename
+    scaler_path = MODELS_DIR / scaler_filename
+
+    try:
+        with open(model_path, "rb") as file_model:
+            model = pickle.load(file_model)
+        with open(scaler_path, "rb") as file_scaler:
+            scaler = pickle.load(file_scaler)
+        return model, scaler
+    except Exception:
+        # Fallback aman jika terjadi ketidakcocokan versi scikit-learn / numpy di Streamlit Cloud
+        fallback_models = _train_fallback_models()
+        return fallback_models[model_filename]
 
 
 @st.cache_data
 def load_crop_profiles():
-    knn_model, knn_scaler = load_model("KNN.pkl", "Scaler_KNN.pkl")
-    X_orig = knn_scaler.inverse_transform(knn_model._fit_X)
-    labels = knn_model.classes_[knn_model._y]
-
-    df = pd.DataFrame(X_orig, columns=list(knn_scaler.feature_names_in_))
-    df["label"] = labels
+    if CSV_PATH.exists():
+        df = pd.read_csv(CSV_PATH)
+    else:
+        knn_model, knn_scaler = load_model("KNN.pkl", "Scaler_KNN.pkl")
+        X_orig = knn_scaler.inverse_transform(knn_model._fit_X)
+        df = pd.DataFrame(X_orig, columns=list(knn_scaler.feature_names_in_))
+        df["label"] = knn_model.classes_[knn_model._y]
 
     profiles = {}
     for crop, group in df.groupby("label"):
@@ -93,8 +160,8 @@ def load_crop_profiles():
 
 try:
     crop_profiles = load_crop_profiles()
-except FileNotFoundError:
-    st.error("⚠️ File model di folder `pynbCxv/models_improved/` tidak ditemukan. Jalankan notebook anti-overfit terlebih dahulu.")
+except Exception as e:
+    st.error(f"⚠️ Gagal memuat data profil tanaman: {e}")
     st.stop()
 
 crop_list = sorted(crop_profiles.keys(), key=format_crop)
@@ -112,8 +179,8 @@ model_file, scaler_file = AVAILABLE_MODELS[selected_model_label]
 
 try:
     model, scaler = load_model(model_file, scaler_file)
-except FileNotFoundError:
-    st.error(f"⚠️ File `{model_file}` atau `{scaler_file}` tidak ditemukan di folder `pynbCxv/models_improved/`.")
+except Exception as e:
+    st.error(f"⚠️ Gagal memuat model `{model_file}`: {e}")
     st.stop()
 
 col1, col2 = st.columns(2)
